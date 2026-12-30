@@ -1,0 +1,804 @@
+#!/usr/bin/env bash
+# Interactive and CLI-driven setup script for Traefik.
+# Generates .env with a securely hashed BasicAuth password, prepares acme.json
+# with mode 600, validates Docker Compose configuration, and optionally starts Traefik.
+
+set -euo pipefail
+
+# shellcheck source=bin/_common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
+
+TMP_ENV_FILE=""
+cleanup() {
+  if [[ -n "${TMP_ENV_FILE:-}" && -f "$TMP_ENV_FILE" ]]; then
+    rm -f "$TMP_ENV_FILE"
+  fi
+}
+trap cleanup EXIT
+
+usage() {
+  cat <<'EOF'
+Usage: ./bin/setup [OPTIONS]
+
+Configure and optionally launch Traefik (generates .env, hashes the dashboard
+password, creates acme.json with chmod 600, and validates docker-compose.yml).
+
+Options:
+  --host <hostname>        Dashboard hostname (e.g. traefik.yourdomain.com)
+  --email <email>          Let's Encrypt registration email address
+  --user <username>        Dashboard BasicAuth username (default: admin)
+  --generate-password      Auto-generate a strong 24-character random password
+  --password-stdin         Read the dashboard password from stdin (no prompt)
+  --hash-method <method>   Hash backend: auto | htpasswd | docker | openssl (default: auto)
+  --hash-only              Generate and print DASHBOARD_PASSWORD_HASH without writing .env
+  --env-file <path>        Target env file path (default: ./.env)
+  --acme-file <path>       Target ACME storage file path (default: ./acme.json)
+  --force                  Overwrite an existing .env file without prompting
+  --start                  Start Traefik in detached mode after setup
+  --no-start               Do not start Traefik after setup
+  --check                  Validate prerequisites, .env, acme.json, and Compose config only
+  -h, --help               Show this help message and exit
+
+Examples:
+  ./bin/setup
+  ./bin/setup --host traefik.example.com --email ops@example.com --user admin --generate-password --start
+  ./bin/setup --hash-only --generate-password
+  ./bin/setup --check
+EOF
+}
+
+validate_host() {
+  local host="$1"
+  if [[ -z "$host" ]]; then
+    log_error "Dashboard hostname cannot be empty."
+    return 1
+  fi
+  if [[ "$host" == *"://"* || "$host" == *"/"* || "$host" =~ [[:space:]] ]]; then
+    log_error "Invalid hostname '$host': provide a bare hostname without scheme, path, or spaces (e.g. traefik.yourdomain.com)."
+    return 1
+  fi
+  if [[ "$host" =~ ^[Ww][Ww][Ww]\. ]]; then
+    log_error "Omit the leading 'www.' prefix in '$host': docker-compose.yml already configures a www.<host> redirect router."
+    return 1
+  fi
+  if [[ "$host" != "localhost" && ! "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]; then
+    log_error "Invalid hostname '$host'. Expected a valid domain or local hostname (e.g. traefik.yourdomain.com or traefik.local)."
+    return 1
+  fi
+  return 0
+}
+
+validate_email() {
+  local email="$1"
+  local re_bad_chars='[[:space:]$"\\'"'"']'
+  if [[ -z "$email" ]]; then
+    log_error "Let's Encrypt email cannot be empty."
+    return 1
+  fi
+  if [[ "$email" =~ $re_bad_chars ]]; then
+    log_error "Email address contains unsupported whitespace or special characters."
+    return 1
+  fi
+  if [[ ! "$email" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; then
+    log_error "Invalid email address '$email'."
+    return 1
+  fi
+  return 0
+}
+
+validate_username() {
+  local username="$1"
+  if [[ -z "$username" ]]; then
+    log_error "Dashboard username cannot be empty."
+    return 1
+  fi
+  if [[ ! "$username" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    log_error "Invalid username '$username': use only letters, digits, '.', '_', and '-' (no ':', ',', '$', or spaces)."
+    return 1
+  fi
+  return 0
+}
+
+validate_password() {
+  local password="$1"
+  local byte_len
+  if [[ -z "$password" ]]; then
+    log_error "Dashboard password cannot be empty."
+    return 1
+  fi
+  if [[ "$password" == *$'\n'* || "$password" == *$'\r'* ]]; then
+    log_error "Dashboard password cannot contain newline characters."
+    return 1
+  fi
+  byte_len="$(LC_ALL=C printf '%s' "$password" | wc -c | tr -d '[:space:]')"
+  if (( byte_len > 72 )); then
+    log_error "Dashboard password exceeds the 72-byte bcrypt limit (${byte_len} bytes). Use 72 bytes or fewer."
+    return 1
+  fi
+  return 0
+}
+
+generate_random_password() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -base64 18 | tr -d '\r\n'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import secrets; print(secrets.token_urlsafe(18))'
+  elif [[ -r /dev/urandom ]] && command -v base64 >/dev/null 2>&1; then
+    dd if=/dev/urandom bs=18 count=1 2>/dev/null | base64 | tr -d '\r\n'
+  else
+    die "Unable to generate a random password: install 'openssl' or 'python3'."
+  fi
+}
+
+_extract_htpasswd_hash() {
+  local username="$1"
+  tr -d '\r' | awk -F: -v u="$username" '$1 == u { print substr($0, length(u) + 2); exit }'
+}
+
+_hash_with_htpasswd() {
+  local username="$1"
+  local password="$2"
+  local hash=""
+
+  if ! command -v htpasswd >/dev/null 2>&1; then
+    return 1
+  fi
+
+  hash="$(printf '%s\n' "$password" | htpasswd -niBC 10 "$username" 2>/dev/null | _extract_htpasswd_hash "$username" || true)"
+  if [[ -z "$hash" ]]; then
+    hash="$(printf '%s\n' "$password" | htpasswd -niB "$username" 2>/dev/null | _extract_htpasswd_hash "$username" || true)"
+  fi
+
+  if [[ -z "$hash" ]]; then
+    return 1
+  fi
+  printf '%s' "$hash"
+}
+
+_hash_with_docker() {
+  local username="$1"
+  local password="$2"
+  local hash=""
+
+  if ! command -v docker >/dev/null 2>&1 || ! is_docker_daemon_running; then
+    return 1
+  fi
+
+  log_info "Generating bcrypt hash via Docker (httpd:2.4-alpine)..." >&2
+  hash="$(printf '%s\n' "$password" | docker run --rm -i httpd:2.4-alpine htpasswd -niBC 10 "$username" | _extract_htpasswd_hash "$username" || true)"
+  if [[ -z "$hash" ]]; then
+    return 1
+  fi
+  printf '%s' "$hash"
+}
+
+_hash_with_openssl() {
+  local password="$1"
+  local hash=""
+
+  if ! command -v openssl >/dev/null 2>&1; then
+    return 1
+  fi
+
+  hash="$(printf '%s\n' "$password" | openssl passwd -apr1 -stdin 2>/dev/null | tr -d '\r\n' || true)"
+  if [[ ! "$hash" =~ ^\$apr1\$ ]]; then
+    return 1
+  fi
+  printf '%s' "$hash"
+}
+
+hash_password() {
+  local username="$1"
+  local password="$2"
+  local method="${3:-auto}"
+  local hash=""
+
+  case "$method" in
+    htpasswd)
+      hash="$(_hash_with_htpasswd "$username" "$password")" || die "Local 'htpasswd' is unavailable or failed. Install apache2-utils / httpd-tools."
+      ;;
+    docker)
+      hash="$(_hash_with_docker "$username" "$password")" || die "Docker 'httpd:2.4-alpine' hashing failed. Ensure Docker daemon is running."
+      ;;
+    openssl)
+      log_warn "Using APR1 (MD5-based) password hashing via openssl. Install 'htpasswd' for stronger bcrypt hashes."
+      hash="$(_hash_with_openssl "$password")" || die "OpenSSL APR1 hashing failed."
+      ;;
+    auto)
+      if hash="$(_hash_with_htpasswd "$username" "$password")"; then
+        log_ok "Password hashed with bcrypt (local htpasswd)." >&2
+      elif hash="$(_hash_with_docker "$username" "$password")"; then
+        log_ok "Password hashed with bcrypt (Docker httpd:2.4-alpine)." >&2
+      elif hash="$(_hash_with_openssl "$password")"; then
+        log_warn "Local 'htpasswd' and Docker hashing unavailable; fell back to APR1 (MD5) via openssl. Install apache2-utils / httpd-tools for bcrypt."
+      else
+        die "No supported password hashing tool found. Install 'htpasswd' (apache2-utils / httpd-tools), start Docker, or install 'openssl'."
+      fi
+      ;;
+    *)
+      die "Unsupported hash method '$method'. Expected: auto, htpasswd, docker, or openssl."
+      ;;
+  esac
+
+  local re_valid_hash='^\$(2[aby]|apr1)\$[^[:space:]'"'"']+$'
+  if [[ ! "$hash" =~ $re_valid_hash ]]; then
+    die "Generated password hash did not match expected Traefik BasicAuth format."
+  fi
+
+  printf '%s' "$hash"
+}
+
+prompt_yes_no() {
+  local prompt="$1"
+  local default="${2:-n}"
+  local reply suffix
+
+  if [[ ! -t 0 ]]; then
+    [[ "$default" == "y" ]]
+    return $?
+  fi
+
+  if [[ "$default" == "y" ]]; then
+    suffix="[Y/n]"
+  else
+    suffix="[y/N]"
+  fi
+
+  while true; do
+    printf '%s %s ' "$prompt" "$suffix" >&2
+    IFS= read -r reply || die "Input aborted."
+    reply="${reply%$'\r'}"
+    if [[ -z "$reply" ]]; then
+      reply="$default"
+    fi
+    case "${reply,,}" in
+      y|yes) return 0 ;;
+      n|no)  return 1 ;;
+      *)     log_warn "Please answer 'y' or 'n'." ;;
+    esac
+  done
+}
+
+prompt_validated() {
+  local prompt="$1"
+  local default_val="$2"
+  local validator="$3"
+  local value
+
+  if [[ ! -t 0 ]]; then
+    die "Interactive prompt required for '$prompt', but stdin is not a TTY. Pass CLI flags instead (see ./bin/setup --help)."
+  fi
+
+  while true; do
+    if [[ -n "$default_val" ]]; then
+      printf '%s [%s]: ' "$prompt" "$default_val" >&2
+    else
+      printf '%s: ' "$prompt" >&2
+    fi
+    IFS= read -r value || die "Input aborted."
+    value="${value%$'\r'}"
+    if [[ -z "$value" && -n "$default_val" ]]; then
+      value="$default_val"
+    fi
+    if "$validator" "$value"; then
+      printf '%s' "$value"
+      return 0
+    fi
+  done
+}
+
+prompt_password_interactive() {
+  local password="" confirm=""
+
+  if [[ ! -t 0 ]]; then
+    die "Interactive password prompt requires a TTY. Use --generate-password or --password-stdin."
+  fi
+
+  while true; do
+    printf 'Dashboard password (input hidden): ' >&2
+    IFS= read -r -s password || die "Input aborted."
+    printf '\n' >&2
+    password="${password%$'\r'}"
+
+    if ! validate_password "$password"; then
+      continue
+    fi
+
+    if (( ${#password} < 12 )); then
+      log_warn "Password is shorter than 12 characters. A stronger password is recommended for production."
+      if ! prompt_yes_no "Keep this shorter password anyway?" "n"; then
+        continue
+      fi
+    fi
+
+    printf 'Confirm dashboard password: ' >&2
+    IFS= read -r -s confirm || die "Input aborted."
+    printf '\n' >&2
+    confirm="${confirm%$'\r'}"
+
+    if [[ "$password" != "$confirm" ]]; then
+      log_error "Passwords do not match. Please try again."
+      continue
+    fi
+
+    printf '%s' "$password"
+    return 0
+  done
+}
+
+write_env_file() {
+  local target_file="$1"
+  local host="$2"
+  local email="$3"
+  local username="$4"
+  local password_hash="$5"
+  local target_dir
+
+  target_dir="$(dirname "$target_file")"
+  mkdir -p "$target_dir"
+
+  TMP_ENV_FILE="$(mktemp "${target_dir}/.tmp.traefik-setup.XXXXXX")"
+  chmod 600 "$TMP_ENV_FILE"
+
+  cat > "$TMP_ENV_FILE" <<EOF
+# Traefik environment configuration generated by bin/setup
+# DASHBOARD_PASSWORD_HASH is single-quoted so Docker Compose preserves '\$' literally.
+
+TRAEFIK_DASHBOARD_HOST=${host}
+LETSENCRYPT_EMAIL=${email}
+DASHBOARD_USERNAME=${username}
+DASHBOARD_PASSWORD_HASH='${password_hash}'
+EOF
+
+  mv -f "$TMP_ENV_FILE" "$target_file"
+  chmod 600 "$target_file"
+  TMP_ENV_FILE=""
+  log_ok "Wrote $target_file with permissions 600."
+}
+
+_strip_env_value() {
+  local raw="$1"
+  local re_sq='^('"'"'[^'"'"']*'"'"')([[:space:]]*(#.*)?)?$'
+  local re_dq='^("[^"]*")([[:space:]]*(#.*)?)?$'
+  # Trim leading whitespace
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+
+  if [[ "$raw" == \'* ]]; then
+    # Preserve single-quoted token up to closing quote (strip trailing comment)
+    if [[ "$raw" =~ $re_sq ]]; then
+      printf '%s' "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  elif [[ "$raw" == \"* ]]; then
+    if [[ "$raw" =~ $re_dq ]]; then
+      printf '%s' "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  else
+    # Unquoted: strip trailing inline comment preceded by whitespace
+    raw="$(printf '%s' "$raw" | sed -E 's/[[:space:]]+#.*$//')"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+  fi
+  printf '%s' "$raw"
+}
+
+_unquote_simple() {
+  local val="$1"
+  if [[ "$val" == \'*\' && ${#val} -ge 2 ]]; then
+    val="${val#\'}"
+    val="${val%\'}"
+  elif [[ "$val" == \"*\" && ${#val} -ge 2 ]]; then
+    val="${val#\"}"
+    val="${val%\"}"
+  fi
+  printf '%s' "$val"
+}
+
+check_env_file() {
+  local file="$1"
+  local errors=0
+  local mode=""
+  local val_host="" val_email="" val_user="" val_hash=""
+  local line key raw_val cleaned
+
+  if [[ ! -f "$file" ]]; then
+    log_error "Environment file not found: $file"
+    return 1
+  fi
+
+  mode="$(get_file_mode "$file")"
+  if [[ -n "$mode" && "$mode" != "600" && "$mode" != "400" ]]; then
+    log_warn "$file has mode $mode; mode 600 is recommended (run: chmod 600 \"$file\")."
+  else
+    log_ok "Environment file permissions OK ($file, mode ${mode:-unknown})."
+  fi
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    if [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]]; then
+      continue
+    fi
+    if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      key="${BASH_REMATCH[2]}"
+      raw_val="${BASH_REMATCH[3]}"
+      cleaned="$(_strip_env_value "$raw_val")"
+      case "$key" in
+        TRAEFIK_DASHBOARD_HOST)  val_host="$cleaned" ;;
+        LETSENCRYPT_EMAIL)       val_email="$cleaned" ;;
+        DASHBOARD_USERNAME)      val_user="$cleaned" ;;
+        DASHBOARD_PASSWORD_HASH) val_hash="$cleaned" ;;
+      esac
+    fi
+  done < "$file"
+
+  if [[ -z "$val_host" ]]; then
+    log_error "Missing or empty TRAEFIK_DASHBOARD_HOST in $file."
+    errors=$((errors + 1))
+  elif ! validate_host "$(_unquote_simple "$val_host")"; then
+    errors=$((errors + 1))
+  else
+    log_ok "TRAEFIK_DASHBOARD_HOST is set and valid."
+  fi
+
+  if [[ -z "$val_email" ]]; then
+    log_error "Missing or empty LETSENCRYPT_EMAIL in $file."
+    errors=$((errors + 1))
+  elif ! validate_email "$(_unquote_simple "$val_email")"; then
+    errors=$((errors + 1))
+  else
+    log_ok "LETSENCRYPT_EMAIL is set and valid."
+  fi
+
+  if [[ -z "$val_user" ]]; then
+    log_error "Missing or empty DASHBOARD_USERNAME in $file."
+    errors=$((errors + 1))
+  elif ! validate_username "$(_unquote_simple "$val_user")"; then
+    errors=$((errors + 1))
+  else
+    log_ok "DASHBOARD_USERNAME is set and valid."
+  fi
+
+  local re_dq_start='^"'
+  local re_sq_double_dollar='^'"'"'[^'"'"']*\$\$'
+  local re_unquoted_single_dollar='^\$(2[aby]|apr1)\$'
+  local re_valid_sq_hash='^'"'"'\$(2[aby]|apr1)\$[^[:space:]'"'"']+'"'"'$'
+  local re_valid_escaped_hash='^\$\$(2[aby]|apr1)\$\$[^[:space:]"'"'"']+$'
+
+  if [[ -z "$val_hash" ]]; then
+    log_error "Missing or empty DASHBOARD_PASSWORD_HASH in $file."
+    errors=$((errors + 1))
+  elif [[ "$val_hash" == *":"* ]]; then
+    log_error "DASHBOARD_PASSWORD_HASH appears to contain a ':' (do not include the 'username:' prefix)."
+    errors=$((errors + 1))
+  elif [[ "$val_hash" =~ $re_dq_start ]]; then
+    log_error "DASHBOARD_PASSWORD_HASH uses double quotes, which allow Docker Compose variable interpolation. Use single quotes ('\$2y\$...')."
+    errors=$((errors + 1))
+  elif [[ "$val_hash" =~ $re_sq_double_dollar ]]; then
+    log_error "DASHBOARD_PASSWORD_HASH uses doubled '\$\$' inside single quotes. Inside single quotes, use single '\$' ('\$2y\$...')."
+    errors=$((errors + 1))
+  elif [[ "$val_hash" =~ $re_unquoted_single_dollar ]]; then
+    log_error "DASHBOARD_PASSWORD_HASH has unquoted single '\$', which Docker Compose interpolates as empty variables. Wrap it in single quotes ('\$2y\$...')."
+    errors=$((errors + 1))
+  elif [[ "$val_hash" =~ $re_valid_sq_hash ]]; then
+    log_ok "DASHBOARD_PASSWORD_HASH format is valid (single-quoted literal hash)."
+  elif [[ "$val_hash" =~ $re_valid_escaped_hash ]]; then
+    log_ok "DASHBOARD_PASSWORD_HASH format is valid (escaped \$\$ format)."
+  else
+    log_error "DASHBOARD_PASSWORD_HASH does not match a supported bcrypt or APR1 hash format."
+    errors=$((errors + 1))
+  fi
+
+  (( errors == 0 ))
+}
+
+check_acme_file() {
+  local file="$1"
+  local mode=""
+
+  if [[ -d "$file" ]]; then
+    log_error "$file is a directory instead of a file."
+    return 1
+  fi
+  if [[ ! -f "$file" ]]; then
+    log_error "ACME storage file not found: $file (run ./bin/setup to create it)."
+    return 1
+  fi
+  mode="$(get_file_mode "$file")"
+  if [[ -n "$mode" && "$mode" != "600" ]]; then
+    log_error "$file has mode $mode; Traefik requires mode 600 (run: chmod 600 \"$file\")."
+    return 1
+  fi
+  log_ok "ACME storage file OK ($file, mode ${mode:-600})."
+  return 0
+}
+
+validate_compose_config() {
+  local stderr_output=""
+
+  if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
+    log_warn "Skipping Docker Compose config validation ('docker compose' not available)."
+    return 0
+  fi
+
+  # Discard stdout so interpolated secrets are never printed; capture stderr only.
+  if ! stderr_output="$(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" config 2>&1 >/dev/null)"; then
+    log_error "Docker Compose configuration validation failed:"
+    printf '%s\n' "$stderr_output" >&2
+    return 1
+  fi
+
+  if [[ -n "$stderr_output" ]]; then
+    log_warn "Docker Compose reported warnings:"
+    printf '%s\n' "$stderr_output" >&2
+    if [[ "$stderr_output" == *"variable is not set"* ]]; then
+      log_error "Unset or unescaped variable detected during Docker Compose interpolation."
+      return 1
+    fi
+  fi
+
+  log_ok "Docker Compose configuration validated cleanly."
+  return 0
+}
+
+main() {
+  local opt_host=""
+  local opt_email=""
+  local opt_user=""
+  local opt_generate_password=0
+  local opt_password_stdin=0
+  local opt_hash_method="auto"
+  local opt_hash_only=0
+  local opt_force=0
+  local opt_start=""
+  local opt_check=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --host)
+        [[ $# -ge 2 ]] || die "--host requires a value."
+        opt_host="$2"
+        shift 2
+        ;;
+      --email)
+        [[ $# -ge 2 ]] || die "--email requires a value."
+        opt_email="$2"
+        shift 2
+        ;;
+      --user)
+        [[ $# -ge 2 ]] || die "--user requires a value."
+        opt_user="$2"
+        shift 2
+        ;;
+      --generate-password)
+        opt_generate_password=1
+        shift
+        ;;
+      --password-stdin)
+        opt_password_stdin=1
+        shift
+        ;;
+      --hash-method)
+        [[ $# -ge 2 ]] || die "--hash-method requires a value (auto|htpasswd|docker|openssl)."
+        opt_hash_method="$2"
+        shift 2
+        ;;
+      --hash-only)
+        opt_hash_only=1
+        shift
+        ;;
+      --env-file)
+        [[ $# -ge 2 ]] || die "--env-file requires a file path."
+        ENV_FILE="$2"
+        shift 2
+        ;;
+      --acme-file)
+        [[ $# -ge 2 ]] || die "--acme-file requires a file path."
+        ACME_FILE="$2"
+        shift 2
+        ;;
+      --force)
+        opt_force=1
+        shift
+        ;;
+      --start)
+        opt_start="yes"
+        shift
+        ;;
+      --no-start)
+        opt_start="no"
+        shift
+        ;;
+      --check)
+        opt_check=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "Unknown option: $1 (run './bin/setup --help' for usage)."
+        ;;
+    esac
+  done
+
+  if (( opt_generate_password == 1 && opt_password_stdin == 1 )); then
+    die "Cannot combine --generate-password and --password-stdin."
+  fi
+
+  # Mode 1: Check-only validation
+  if (( opt_check == 1 )); then
+    local check_failed=0
+    log_info "Running Traefik configuration check..."
+    require_docker_compose
+    if is_docker_daemon_running; then
+      log_ok "Docker daemon is running."
+    else
+      log_warn "Docker daemon is not reachable (start Docker before launching Traefik)."
+    fi
+    check_env_file "$ENV_FILE" || check_failed=1
+    check_acme_file "$ACME_FILE" || check_failed=1
+    if [[ -f "$ENV_FILE" ]]; then
+      validate_compose_config || check_failed=1
+    fi
+    if (( check_failed != 0 )); then
+      die "Configuration check failed. Resolve the errors above before starting Traefik."
+    fi
+    log_ok "All checks passed."
+    exit 0
+  fi
+
+  # Mode 2: Hash-only helper
+  if (( opt_hash_only == 1 )); then
+    local username="${opt_user:-admin}"
+    local password=""
+    local generated_password=""
+    local password_hash=""
+
+    validate_username "$username" || exit 1
+
+    if (( opt_generate_password == 1 )); then
+      password="$(generate_random_password)"
+      generated_password="$password"
+    elif (( opt_password_stdin == 1 )); then
+      IFS= read -r password || true
+      password="${password%$'\r'}"
+      validate_password "$password" || exit 1
+    else
+      if [[ -t 0 ]] && prompt_yes_no "Generate a strong random password automatically?" "y"; then
+        password="$(generate_random_password)"
+        generated_password="$password"
+      else
+        password="$(prompt_password_interactive)"
+      fi
+    fi
+
+    password_hash="$(hash_password "$username" "$password" "$opt_hash_method")"
+    unset password
+
+    if [[ -n "$generated_password" ]]; then
+      log_info "Generated password (save it now; it will not be shown again): $generated_password" >&2
+      unset generated_password
+    fi
+
+    printf "DASHBOARD_PASSWORD_HASH='%s'\n" "$password_hash"
+    exit 0
+  fi
+
+  # Mode 3: Full guided or flag-driven setup
+  log_info "Starting Traefik setup in $PROJECT_ROOT..."
+  require_docker_compose
+  if is_docker_daemon_running; then
+    log_ok "Docker and Docker Compose are available."
+  else
+    log_warn "Docker daemon does not appear to be running. Setup will still prepare configuration files."
+  fi
+
+  local should_write_env=1
+  if [[ -f "$ENV_FILE" && "$opt_force" -eq 0 ]]; then
+    log_warn "Environment file already exists: $ENV_FILE"
+    if ! prompt_yes_no "Overwrite existing $ENV_FILE?" "n"; then
+      should_write_env=0
+      log_info "Keeping existing $ENV_FILE."
+    fi
+  fi
+
+  local host="" email="" username="" password="" generated_password="" password_hash=""
+
+  if (( should_write_env == 1 )); then
+    if [[ -n "$opt_host" ]]; then
+      validate_host "$opt_host" || exit 1
+      host="$opt_host"
+    else
+      host="$(prompt_validated "Traefik dashboard hostname (e.g. traefik.yourdomain.com)" "" validate_host)"
+    fi
+
+    if [[ -n "$opt_email" ]]; then
+      validate_email "$opt_email" || exit 1
+      email="$opt_email"
+    else
+      email="$(prompt_validated "Let's Encrypt email address" "" validate_email)"
+    fi
+
+    if [[ -n "$opt_user" ]]; then
+      validate_username "$opt_user" || exit 1
+      username="$opt_user"
+    else
+      username="$(prompt_validated "Dashboard username" "admin" validate_username)"
+    fi
+
+    if (( opt_generate_password == 1 )); then
+      password="$(generate_random_password)"
+      generated_password="$password"
+    elif (( opt_password_stdin == 1 )); then
+      IFS= read -r password || true
+      password="${password%$'\r'}"
+      validate_password "$password" || exit 1
+    else
+      if [[ -t 0 ]] && prompt_yes_no "Generate a strong random password automatically?" "y"; then
+        password="$(generate_random_password)"
+        generated_password="$password"
+      else
+        password="$(prompt_password_interactive)"
+      fi
+    fi
+
+    password_hash="$(hash_password "$username" "$password" "$opt_hash_method")"
+    unset password
+
+    write_env_file "$ENV_FILE" "$host" "$email" "$username" "$password_hash"
+  else
+    check_env_file "$ENV_FILE" || die "Existing $ENV_FILE has validation errors. Fix it or re-run './bin/setup --force'."
+  fi
+
+  ensure_acme_file "$ACME_FILE"
+  validate_compose_config || die "Docker Compose configuration check failed."
+
+  printf '\n'
+  log_ok "Traefik setup complete."
+  if [[ -n "$host" ]]; then
+    printf '  Dashboard URL : https://%s\n' "$host"
+    printf '  Username      : %s\n' "$username"
+  fi
+  if [[ -n "$generated_password" ]]; then
+    printf '  Password      : %s\n' "$generated_password"
+    log_warn "Store this generated password in your password manager now; it is not saved in plaintext."
+    unset generated_password
+  fi
+  printf '\n'
+
+  if [[ -n "$host" ]]; then
+    if [[ "$host" == *.local || "$host" == *.localhost || "$host" == "localhost" ]]; then
+      log_info "Local hostname detected: ensure '$host' resolves to this host (e.g. via /etc/hosts)."
+      log_info "Note: Let's Encrypt HTTP-01 requires a public DNS record and reachable ports 80/443."
+    else
+      log_info "Ensure DNS for '$host' points to this server and ports 80 and 443 are reachable."
+    fi
+  fi
+
+  local should_start=0
+  if [[ "$opt_start" == "yes" ]]; then
+    should_start=1
+  elif [[ "$opt_start" == "no" ]]; then
+    should_start=0
+  elif [[ -t 0 ]]; then
+    if prompt_yes_no "Start Traefik now in detached mode (docker compose up -d)?" "y"; then
+      should_start=1
+    fi
+  fi
+
+  if (( should_start == 1 )); then
+    if ! is_docker_daemon_running; then
+      die "Cannot start Traefik: Docker daemon is not running. Start Docker, then run './bin/up -d'."
+    fi
+    log_info "Starting Traefik..."
+    cd "$PROJECT_ROOT"
+    run_compose up -d
+    log_ok "Traefik is running."
+    run_compose ps
+  else
+    log_info "Next step: start Traefik with './bin/up -d' (or './bin/logs' to inspect logs)."
+  fi
+}
+
+main "$@"

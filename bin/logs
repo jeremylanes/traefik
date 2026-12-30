@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-# Go to the project root
-cd "$(dirname "$0")/.."
+# shellcheck source=bin/_common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
 
-# verify if we have a parameter
-if [ -n "$1" ]; then
-  echo "Logs for $1 service..."
-  docker compose -f docker-compose.yml logs -f "$1"
+require_docker_compose
+
+cd "$PROJECT_ROOT"
+if [[ $# -gt 0 ]]; then
+  log_info "Logs for: $*"
+  run_compose logs -f "$@"
 else
-  echo "Logs for all services..."
-  docker compose -f docker-compose.yml logs -f
+  log_info "Logs for all services..."
+  run_compose logs -f
 fi

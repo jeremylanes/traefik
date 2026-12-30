@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-# Go to the project root
-cd "$(dirname "$0")/.."
+# shellcheck source=bin/_common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
 
-# Build with update
-# docker compose -f docker-compose.yml build --no-cache
+require_docker_compose
+require_env_file
+ensure_acme_file
 
-# Run services
-docker compose -f docker-compose.yml up --build
+cd "$PROJECT_ROOT"
+run_compose up "$@"

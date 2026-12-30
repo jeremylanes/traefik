@@ -1,6 +1,6 @@
 # Traefik Load Balancer
 
-This project provides a robust Traefik setup using Docker Compose, ideal for managing and routing traffic to your containerized applications with automatic SSL certificate generation via Let's Encrypt.
+This project provides a Traefik reverse proxy setup using Docker Compose, with automatic HTTPS certificate issuance and renewal via Let's Encrypt and a BasicAuth-protected dashboard.
 
 ---
 
@@ -9,123 +9,147 @@ This project provides a robust Traefik setup using Docker Compose, ideal for man
 Before you begin, ensure you have the following installed:
 
 * **Docker**: [Get Docker](https://docs.docker.com/get-docker/)
-* **Docker Compose**: Comes with Docker Desktop, or [install standalone](https://docs.docker.com/compose/install/)
-* **`htpasswd` utility**: Often available in `apache2-utils` or `httpd-tools` packages (e.g., `sudo apt-get install apache2-utils` on Debian/Ubuntu, `sudo yum install httpd-tools` on CentOS/RHEL).
+* **Docker Compose**: Included as the `docker compose` plugin with modern Docker installations ([install guide](https://docs.docker.com/compose/install/))
+* **Password hashing tool (optional)**: `htpasswd` (`apache2-utils` on Debian/Ubuntu, `httpd-tools` on RHEL/Fedora) for local bcrypt hashing. If `htpasswd` is not installed, `./bin/setup` automatically falls back to Docker (`httpd:2.4-alpine`) or `openssl` (`-apr1`).
 
 ---
 
 ## Quick Start
 
-1.  **Clone the repository:**
+1. **Clone the repository:**
 
-    ```bash
-    git clone https://github.com/jeremylanes/traefik.git
-    cd traefik
-    ```
+   ```bash
+   git clone https://github.com/jeremylanes/traefik.git
+   cd traefik
+   ```
 
-2.  **Generate a hashed password for the Traefik dashboard:**
+2. **Run the guided setup script:**
 
-    Replace `yourusername` and `yourpassword` with your desired credentials. The `htpasswd` command will output a string like `yourusername:$$apr1$$nSIR3PCw$$QAv6OwMGxOOzsn2o5UOHr0`.
+   ```bash
+   ./bin/setup
+   ```
 
-    ```bash  
-    htpasswd -nb yourusername "yourpassword" | sed -e 's/\$/\$\$/g'
-    ```
+   `./bin/setup` guides you through every required step:
+   * Verifies Docker and Docker Compose availability.
+   * Prompts for `TRAEFIK_DASHBOARD_HOST`, `LETSENCRYPT_EMAIL`, and `DASHBOARD_USERNAME`.
+   * Either generates a strong random password or prompts securely (hidden input), hashes it with bcrypt (`htpasswd` / Docker fallback) or APR1 (`openssl`), and writes `.env` with `chmod 600`.
+   * Creates `./acme.json` (if missing) and enforces `chmod 600` permissions without overwriting existing certificates.
+   * Validates `docker-compose.yml` interpolation via `docker compose config`.
+   * Optionally starts Traefik in detached mode (`docker compose up -d`).
 
-3.  **Create a `.env` file:**
+### Useful `bin/` Commands
 
-    Create a file named `.env` in the root of your project directory and populate it with the following, using the hashed password generated in the previous step. **Remember to escape any `$` in the hashed password with `$$` in the `.env` file.**
+```bash
+# Interactive setup (generates .env, hashes password, prepares acme.json, starts Traefik)
+./bin/setup
 
-    ```ini
-    DASHBOARD_USERNAME=yourusername
-    DASHBOARD_PASSWORD_HASH=$$apr1$$nSIR3PCw$$QAv6OwMGxOOzsn2o5UOHr0 # Example: replace with your generated hash
-    TRAEFIK_DASHBOARD_HOST=traefik.yourdomain.com # Replace with your desired dashboard hostname
-    ```
+# Non-interactive setup with auto-generated password
+./bin/setup --host traefik.yourdomain.com --email admin@yourdomain.com --user admin --generate-password --start
 
-    *Example `.env` content based on your provided info:*
+# Generate a single-quoted DASHBOARD_PASSWORD_HASH only (without modifying .env)
+./bin/setup --hash-only
 
-    ```ini
-    DASHBOARD_USERNAME=lane
-    DASHBOARD_PASSWORD_HASH=$$apr1$$nSIR3PCw$$QAv6OwMGxOOzsn2o5UOHr0
-    TRAEFIK_DASHBOARD_HOST=traefik.local
-    LETSENCRYPT_EMAIL=email@exemple.com
-    ```
+# Validate prerequisites, .env format, acme.json permissions, and Compose config
+./bin/setup --check
 
-    **Note:** For `TRAEFIK_DASHBOARD_HOST`, ensure `traefik.tune.local` (or your chosen hostname) resolves to your Docker host's IP address. For local testing, you might need to add an entry to your `/etc/hosts` file (or equivalent on Windows).
+# Start, inspect logs, or stop Traefik
+./bin/up -d
+./bin/logs
+./bin/down
+```
 
-4.  **Create the persistent storage for Let's Encrypt certificates:**
+---
 
-    ```bash
-    mkdir -p /opt/traefik
-    touch /opt/traefik/acme.json
-    chmod 600 /opt/traefik/acme.json
-    ```
+## Manual Setup
 
-5.  **Start Traefik:**
+If you prefer configuring everything manually instead of running `./bin/setup`:
 
-    ```bash
-    docker compose up -d
-    ```
+1. **Copy the environment template:**
+
+   ```bash
+   cp .example.env .env
+   chmod 600 .env
+   ```
+
+2. **Generate a bcrypt password hash (hash only, without the `username:` prefix):**
+
+   `docker-compose.yml` builds the BasicAuth label as `${DASHBOARD_USERNAME}:${DASHBOARD_PASSWORD_HASH}`, so `DASHBOARD_PASSWORD_HASH` must contain only the hash part.
+
+   ```bash
+   htpasswd -nbB yourusername "yourpassword" | cut -d':' -f2-
+   ```
+
+3. **Populate `.env`:**
+
+   Wrap `DASHBOARD_PASSWORD_HASH` in single quotes (`'...'`) so Docker Compose preserves `$` characters literally without variable interpolation:
+
+   ```ini
+   TRAEFIK_DASHBOARD_HOST=traefik.yourdomain.com
+   LETSENCRYPT_EMAIL=admin@yourdomain.com
+   DASHBOARD_USERNAME=yourusername
+   DASHBOARD_PASSWORD_HASH='$2y$10$REPLACE_WITH_YOUR_GENERATED_HASH'
+   ```
+
+   **Note:** Do not include a `www.` prefix in `TRAEFIK_DASHBOARD_HOST`; `docker-compose.yml` automatically configures a `www.<host>` redirect router. For local testing (e.g. `traefik.local`), ensure the hostname resolves to your Docker host (such as via `/etc/hosts`).
+
+4. **Create persistent storage for Let's Encrypt certificates:**
+
+   `docker-compose.yml` mounts `./acme.json` from the project root (for example `/opt/traefik/acme.json` when cloned into `/opt/traefik`):
+
+   ```bash
+   touch ./acme.json
+   chmod 600 ./acme.json
+   ```
+
+5. **Start Traefik:**
+
+   ```bash
+   ./bin/up -d
+   ```
 
 ---
 
 ## Accessing the Traefik Dashboard
 
-Once Traefik is running, you can access its dashboard at the hostname you defined in your `.env` file (e.g., `https://traefik.tune.local`). You will be prompted for the username and password you set up.
+Once Traefik is running, access the dashboard at `https://<TRAEFIK_DASHBOARD_HOST>` (for example, `https://traefik.yourdomain.com`). You will be prompted for the username and password configured during setup.
 
 ---
 
 ## Integrating Your Applications
 
-To integrate your applications with Traefik, add them to the `traefik_proxy` network and configure Traefik labels in their `docker-compose.yml` files.
-
-Here's a basic example for a web service:
+To route traffic to your applications through Traefik, attach them to the external `traefik_proxy` network and configure Traefik labels in their `docker-compose.yml`:
 
 ```yaml
-version: '3.8'
-
 services:
   my-app:
-    image: containous/whoami # Or your application's image
+    image: traefik/whoami # Replace with your application's image
     container_name: my-app
     networks:
-      - traefik_proxy # Connect to Traefik's external network
+      - traefik_proxy
     labels:
-      # Enable Traefik for this service
       - "traefik.enable=true"
-
-      # HTTP Router: Redirects to HTTPS
-      - "traefik.http.routers.my-app-http.entrypoints=web"
-      - "traefik.http.routers.my-app-http.rule=Host(`my-app.yourdomain.com`)" # Replace with your application's domain
-      - "traefik.http.routers.my-app-http.middlewares=my-app-redirect-to-https@docker"
-
-      # HTTPS Router: Secure access with Let's Encrypt
-      - "traefik.http.routers.my-app-https.entrypoints=websecure"
-      - "traefik.http.routers.my-app-https.rule=Host(`my-app.yourdomain.com`)" # Replace with your application's domain
-      - "traefik.http.routers.my-app-https.tls=true"
-      - "traefik.http.routers.my-app-https.tls.certresolver=myresolver" # Use the Let's Encrypt resolver from Traefik
-
-      # Define the target service and its internal port
-      - "traefik.http.services.my-app-service.loadbalancer.server.port=80" # The port your application listens on internally
-
-      # Middleware for HTTP to HTTPS redirection
-      - "traefik.http.middlewares.my-app-redirect-to-https.redirectscheme.scheme=https"
-      - "traefik.http.middlewares.my-app-redirect-to-https.redirectscheme.permanent=true"
+      - "traefik.http.routers.my-app.entrypoints=websecure"
+      - "traefik.http.routers.my-app.rule=Host(`my-app.yourdomain.com`)"
+      - "traefik.http.routers.my-app.tls=true"
+      - "traefik.http.routers.my-app.tls.certresolver=myresolver"
+      - "traefik.http.services.my-app.loadbalancer.server.port=80"
 
 networks:
   traefik_proxy:
-    external: true # This refers to the network created by your main Traefik setup
+    external: true
 ```
 
-Absolument ! Voici la section complète, mise en forme en Markdown :
+*(Note: HTTP-to-HTTPS permanent redirection is already configured globally on the `web` entrypoint in `docker-compose.yml`, so services only need a `websecure` router.)*
 
 ---
 
 ## Key Features
 
-* **Automatic HTTPS**: Traefik automatically obtains and renews SSL certificates from Let's Encrypt for your services.
-* **Docker Integration**: Automatically discovers and configures routes for your Docker containers based on labels.
-* **Dashboard**: A web UI for monitoring and managing your Traefik instance.
-* **Basic Authentication**: Secure your Traefik dashboard with a username and password.
+* **Automatic HTTPS**: Traefik automatically obtains and renews SSL certificates from Let's Encrypt using the HTTP-01 challenge (`myresolver`).
+* **Global HTTP-to-HTTPS Redirect**: All traffic on port 80 is permanently redirected to HTTPS on port 443.
+* **Docker Integration**: Automatically discovers containers explicitly labeled with `traefik.enable=true` on the `traefik_proxy` network.
+* **Secured Dashboard**: Exposes `api@internal` over HTTPS only, protected by HTTP Basic Authentication (`dashboard-auth`).
+* **www to non-www Redirect**: Redirects `https://www.<TRAEFIK_DASHBOARD_HOST>` to `https://<TRAEFIK_DASHBOARD_HOST>`.
 
 ---
 
@@ -133,41 +157,38 @@ Absolument ! Voici la section complète, mise en forme en Markdown :
 
 ### `docker-compose.yml`
 
-#### `traefik` service:
-
-* Uses `traefik:v3.4` image.
+* Uses the `traefik:latest` image (pinning a specific `v3.x` tag is recommended for deterministic production upgrades).
 * Exposes ports **80** (HTTP) and **443** (HTTPS).
-* Mounts `/var/run/docker.sock` for Docker integration.
-* Mounts `/opt/traefik/acme.json` for persistent storage of Let's Encrypt certificates.
-* Configures HTTP (`web`) and HTTPS (`websecure`) entrypoints.
-* Enables the Docker provider, exposing services only if explicitly labeled.
-* Configures `myresolver` for Let's Encrypt using HTTP challenge.
-* Enables the API dashboard (accessible via a secure router).
-* Sets up a router for the dashboard (`traefik-dashboard`) accessible via the `TRAEFIK_DASHBOARD_HOST` environment variable.
-* Applies `dashboard-auth` middleware for basic authentication using credentials from the `.env` file.
+* Mounts `/var/run/docker.sock` read-only (`:ro`) for Docker service discovery.
+* Mounts `./acme.json` to `/letsencrypt/acme.json` for persistent Let's Encrypt certificate storage.
+* Enables HTTP (`web`) with global permanent redirection to HTTPS (`websecure`).
+* Configures `myresolver` for Let's Encrypt HTTP-01 challenges using `LETSENCRYPT_EMAIL`.
+* Configures routers `dashboard` and `dashboard-www` with BasicAuth middleware `dashboard-auth` and redirect middleware `www-redirect`.
+* Defines the shared `traefik_proxy` Docker network.
 
 ### `.env` file
 
-* **`DASHBOARD_USERNAME`**: Username for dashboard basic authentication.
-* **`DASHBOARD_PASSWORD_HASH`**: Hashed password for dashboard basic authentication (remember to escape `$` with `$$`).
-* **`TRAEFIK_DASHBOARD_HOST`**: The hostname you'll use to access the Traefik dashboard.
+See [.example.env](.example.env) for the full template:
+
+* **`TRAEFIK_DASHBOARD_HOST`**: Hostname used to access the Traefik dashboard (without protocol or leading `www.`).
+* **`LETSENCRYPT_EMAIL`**: Email address registered with Let's Encrypt for ACME certificate issuance and renewal notices.
+* **`DASHBOARD_USERNAME`**: Username for dashboard HTTP Basic Authentication.
+* **`DASHBOARD_PASSWORD_HASH`**: Hashed password only (single-quoted in `.env` so Docker Compose preserves `$` literally).
 
 ---
 
 ## Troubleshooting
 
-### Dashboard Not Accessible:
+### Dashboard Not Accessible
 
-* Check your `.env` file for correct `TRAEFIK_DASHBOARD_HOST` and `DASHBOARD_USERNAME`/`DASHBOARD_PASSWORD_HASH`.
-* Ensure the `traefik_proxy` network is correctly created and connected.
-* Verify DNS resolution for `TRAEFIK_DASHBOARD_HOST`.
-* Check Traefik logs: `docker logs traefik`.
+* Run `./bin/setup --check` to verify `.env`, `acme.json` permissions, and Docker Compose variable interpolation.
+* Ensure the `traefik_proxy` network exists and Traefik is running (`docker compose ps`).
+* Verify DNS resolution (or `/etc/hosts` for local setups) for `TRAEFIK_DASHBOARD_HOST`.
+* Inspect logs with `./bin/logs`.
 
-### SSL Certificate Issues:
+### SSL Certificate Issues
 
-* Ensure port 80 is accessible externally for Let's Encrypt HTTP challenges.
-* Check permissions and existence of `/opt/traefik/acme.json`. It should be `chmod 600`.
-* Verify the email address configured for Let's Encrypt is valid.
-* Review Traefik logs for ACME resolver errors.
-
----
+* Ensure port 80 is reachable from the public internet for Let's Encrypt HTTP-01 challenges.
+* Verify `./acme.json` is a regular file (not a directory) with `chmod 600` permissions.
+* Verify `LETSENCRYPT_EMAIL` is a valid email address.
+* Check Traefik logs (`./bin/logs`) for ACME resolver errors.
