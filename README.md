@@ -52,8 +52,8 @@ Before you begin, ensure you have the following installed:
 # Validate prerequisites, .env format, acme.json permissions, and Compose config
 ./bin/setup --check
 
-# Start, inspect logs, or stop Traefik
-./bin/up -d
+# Start (detached by default), inspect logs, or stop Traefik
+./bin/up
 ./bin/logs
 ./bin/down
 ```
@@ -104,7 +104,7 @@ If you prefer configuring everything manually instead of running `./bin/setup`:
 5. **Start Traefik:**
 
    ```bash
-   ./bin/up -d
+   ./bin/up
    ```
 
 ---

@@ -789,7 +789,7 @@ main() {
 
   if (( should_start == 1 )); then
     if ! is_docker_daemon_running; then
-      die "Cannot start Traefik: Docker daemon is not running. Start Docker, then run './bin/up -d'."
+      die "Cannot start Traefik: Docker daemon is not running. Start Docker, then run './bin/up'."
     fi
     log_info "Starting Traefik..."
     cd "$PROJECT_ROOT"
@@ -797,7 +797,7 @@ main() {
     log_ok "Traefik is running."
     run_compose ps
   else
-    log_info "Next step: start Traefik with './bin/up -d' (or './bin/logs' to inspect logs)."
+    log_info "Next step: start Traefik with './bin/up' (or './bin/logs' to inspect logs)."
   fi
 }
 

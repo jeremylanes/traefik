@@ -1,12 +1,35 @@
 #!/usr/bin/env bash
+# Start Traefik in detached mode (-d) by default.
+# Pass --foreground (or --no-detach) to run attached in the foreground.
+
 set -euo pipefail
 
 # shellcheck source=bin/_common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
+
+detach=1
+args=()
+for arg in "$@"; do
+  case "$arg" in
+    --foreground|--no-detach)
+      detach=0
+      ;;
+    -d|--detach)
+      detach=1
+      ;;
+    *)
+      args+=("$arg")
+      ;;
+  esac
+done
 
 require_docker_compose
 require_env_file
 ensure_acme_file
 
 cd "$PROJECT_ROOT"
-run_compose up "$@"
+if (( detach == 1 )); then
+  run_compose up -d ${args[@]+"${args[@]}"}
+else
+  run_compose up ${args[@]+"${args[@]}"}
+fi
